@@ -2,6 +2,25 @@
 
 All notable changes to `@privos_ai/privos-agent-sdk` are documented here.
 
+## [0.6.2] — 2026-11-28
+
+### Added
+
+- `AgentOptions.excludeSkills` names skills the agent must not offer. An excluded skill is left out of the
+  skill listing and the `Skill` tool rejects it as unknown. Names match case-insensitively.
+
+### Fixed
+
+- `Grep` with `path` set to a file searched nothing and failed with `ENOTDIR` (`posix_spawn` under ripgrep,
+  `scandir` in the JS fallback). It now searches that one file on both paths. As with ripgrep's explicit
+  targets, the `glob`, `type` and `.gitignore` filters do not apply to it.
+- `Grep` output keeps the `path:line` and `path:count` shapes when the target is a single file (ripgrep is
+  run with `--with-filename`).
+- `Grep` with a path that does not exist returns `Grep error: path not found: <path>`. Before, ripgrep
+  reported a misleading `spawn … ENOENT` and the fallback answered "No matches found."
+- The JS fallback no longer prints `--` between non-adjacent matches in content mode when no context lines
+  were requested, matching ripgrep.
+
 ## [0.6.1] — 2026-11-19
 
 ### Fixed

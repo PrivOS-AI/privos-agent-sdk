@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { Tool, ToolContext, ToolResult } from "./base.js";
 import { findExecutable, resolvePath, runRipgrep, truncateOutput } from "./_helpers.js";
 import { ToolExecutionError } from "../core/errors.js";
@@ -22,7 +24,7 @@ const SCHEMA = {
   type: "object" as const,
   properties: {
     pattern:     { type: "string", description: "Regex pattern to search for." },
-    path:        { type: "string", description: "Root directory to search. Defaults to working directory." },
+    path:        { type: "string", description: "File or directory to search. Defaults to working directory." },
     glob:        { type: "string", description: "File filter glob pattern, e.g. '**/*.ts'." },
     type:        { type: "string", description: "File type alias (e.g. 'ts', 'js', 'py'). Passed as rg --type." },
     output_mode: {
@@ -44,8 +46,10 @@ const SCHEMA = {
 const OUTPUT_CAP = 30000;
 const DEFAULT_HEAD_LIMIT = 250;
 
-function buildRgArgs(input: GrepInput, searchRoot: string): string[] {
-  const args: string[] = ["--max-columns", "500"];
+export function buildRgArgs(input: GrepInput, searchRoot: string): string[] {
+  // --with-filename: rg drops the file name when its target is a single file,
+  // which would break the path:line and path:count output shapes.
+  const args: string[] = ["--max-columns", "500", "--with-filename"];
   const mode = input.output_mode ?? "files_with_matches";
 
   if (mode === "files_with_matches") args.push("--files-with-matches");
@@ -130,10 +134,23 @@ export class GrepTool implements Tool<GrepInput> {
     const searchRoot = rootRaw ? resolvePath(rootRaw, ctx.cwd) : ctx.cwd;
     const headLimit = input.head_limit ?? DEFAULT_HEAD_LIMIT;
 
+    let isFile: boolean;
+    try {
+      isFile = (await fs.promises.stat(searchRoot)).isFile();
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return { content: `Grep error: path not found: ${searchRoot}`, summary: "path not found", is_error: true };
+      }
+      return { content: `Grep error: ${(err as Error).message}`, summary: "grep error", is_error: true };
+    }
+
     let rawOutput: string;
     try {
       if (findExecutable("rg")) {
-        const result = await runRipgrep(buildRgArgs(input, searchRoot), searchRoot, ctx.signal);
+        // A file stays the rg target; the child process needs a directory as its cwd.
+        const rgCwd = isFile ? path.dirname(searchRoot) : searchRoot;
+        const result = await runRipgrep(buildRgArgs(input, searchRoot), rgCwd, ctx.signal);
         rawOutput = result.noMatches ? "" : result.output;
       } else {
         rawOutput = await runGrepFallback(input, searchRoot);

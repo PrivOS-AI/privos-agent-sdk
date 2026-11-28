@@ -116,6 +116,12 @@ export interface AgentOptions {
    */
   configDir?: string | string[];
   /**
+   * Skill names to leave out. An excluded skill is not loaded: it is missing from
+   * the skill listing and the `Skill` tool rejects it as unknown. Names match
+   * case-insensitively, like skill names themselves.
+   */
+  excludeSkills?: string[];
+  /**
    * Typed, programmatic interception points around tool calls, prompts, the stop
    * boundary, and compaction. Agent-level, like `canUseTool`. See
    * spec_docs/phase-02/14-hooks.html.
@@ -324,10 +330,12 @@ export class Agent {
       if (!_skillsConnect) {
         _skillsConnect = (async () => {
           const builtinNames = new Set(tools.list().map(t => t.name));
-          const { skills: loaded } = await loadSkillsFromDir({
+          const excluded = new Set((opts.excludeSkills ?? []).map(n => n.toLowerCase()));
+          const { skills: found } = await loadSkillsFromDir({
             configDir: configDirs,
             builtinToolNames: builtinNames,
           });
+          const loaded = found.filter(s => !excluded.has(s.name));
           for (const s of loaded) skills.set(s.name, s);
 
           if (skills.size > 0) {

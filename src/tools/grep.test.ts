@@ -1,8 +1,9 @@
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, spyOn } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { GrepTool } from "./grep.js";
+import * as helpers from "./_helpers.js";
 import type { ToolContext } from "./base.js";
 import { FileReadTracker } from "./file-tracker.js";
 
@@ -282,3 +283,97 @@ describe("GrepTool — invalid regex", () => {
     expect(typeof result.content).toBe("string");
   });
 });
+
+// ---------------------------------------------------------------------------
+// path pointing at a single file, on both search branches
+// ---------------------------------------------------------------------------
+
+/** Real PATH lookup, so the ripgrep variant runs only where rg is installed. */
+function rgOnPath(): boolean {
+  return (process.env.PATH ?? "").split(path.delimiter).some((dir) => {
+    try {
+      fs.accessSync(path.join(dir, "rg"), fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+const BRANCHES = [
+  { name: "ripgrep", skip: !rgOnPath(), forceFallback: false },
+  { name: "fallback", skip: false, forceFallback: true },
+] as const;
+
+for (const branch of BRANCHES) {
+  describe.skipIf(branch.skip)(`GrepTool — path is a file (${branch.name})`, () => {
+    const realFindExecutable = helpers.findExecutable;
+    let findSpy: ReturnType<typeof spyOn> | undefined;
+
+    beforeEach(() => {
+      if (branch.forceFallback) {
+        findSpy = spyOn(helpers, "findExecutable").mockImplementation((name: string) =>
+          name === "rg" ? null : realFindExecutable(name),
+        );
+      }
+    });
+
+    afterEach(() => {
+      findSpy?.mockRestore();
+      findSpy = undefined;
+    });
+
+    /**
+     * ripgrep prints the path it was given and ends with a newline; the fallback
+     * prints a path relative to the file's directory. Normalise both.
+     */
+    async function grepFile(relFile: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
+      const file = path.join(fixtureDir, relFile);
+      const result = await tool.execute(tool.validate({ path: file, ...args }), makeCtx(fixtureDir));
+      const prefix = path.dirname(file) + path.sep;
+      const text = (result.content as string)
+        .trimEnd()
+        .split("\n")
+        .map((l) => (l.startsWith(prefix) ? l.slice(prefix.length) : l))
+        .join("\n");
+      return { text, isError: result.is_error === true };
+    }
+
+    it("files_with_matches lists the file", async () => {
+      expect(await grepFile("src/alpha.ts", { pattern: "TODO" }))
+        .toEqual({ text: "alpha.ts", isError: false });
+    });
+
+    it("content mode prints the file name, line number and line", async () => {
+      expect(await grepFile("src/alpha.ts", { pattern: "TODO", output_mode: "content", "-n": true }))
+        .toEqual({ text: "alpha.ts:2:// TODO: refactor this", isError: false });
+    });
+
+    it("count mode prints file:count", async () => {
+      expect(await grepFile("src/alpha.ts", { pattern: "export", output_mode: "count" }))
+        .toEqual({ text: "alpha.ts:2", isError: false });
+    });
+
+    it("-i matches case-insensitively", async () => {
+      expect(await grepFile("src/alpha.ts", { pattern: "todo", output_mode: "content", "-i": true }))
+        .toEqual({ text: "alpha.ts:// TODO: refactor this", isError: false });
+    });
+
+    it("returns 'No matches found.' when the file has no match", async () => {
+      expect(await grepFile("src/alpha.ts", { pattern: "ZZZNOMATCH" }))
+        .toEqual({ text: "No matches found.", isError: false });
+    });
+
+    it("searches a named file even when .gitignore excludes its directory", async () => {
+      expect(await grepFile("docs/notes.md", { pattern: "TODO" }))
+        .toEqual({ text: "notes.md", isError: false });
+    });
+
+    it("returns a path-not-found error for a missing path", async () => {
+      const missing = path.join(fixtureDir, "src", "missing.ts");
+      const result = await tool.execute(tool.validate({ pattern: "TODO", path: missing }), makeCtx(fixtureDir));
+      expect(result.is_error).toBe(true);
+      expect(result.content).toBe(`Grep error: path not found: ${missing}`);
+    });
+  });
+}

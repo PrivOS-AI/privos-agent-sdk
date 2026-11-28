@@ -52,6 +52,11 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      # The Grep fallback equivalence tests compare against ripgrep and skip
+      # when rg is missing; install it so they run.
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep && rg --version
+
       - name: Test
         run: bun test
 

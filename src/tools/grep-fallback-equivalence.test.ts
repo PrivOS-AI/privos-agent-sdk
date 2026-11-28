@@ -17,7 +17,7 @@ import path from "node:path";
 import os from "node:os";
 import { runRipgrep } from "./_helpers.js";
 import { runGrepFallback } from "./grep-fallback.js";
-import { GrepTool } from "./grep.js";
+import { GrepTool, buildRgArgs } from "./grep.js";
 import type { GrepInput } from "./grep.js";
 
 // ---------------------------------------------------------------------------
@@ -99,40 +99,21 @@ afterAll(async () => {
 
 const tool = new GrepTool();
 
-/** Build the rg arg array from a GrepInput (mirrors GrepTool.buildRgArgs). */
-function buildRgArgs(input: GrepInput, searchRoot: string): string[] {
-  const args: string[] = ["--max-columns", "500"];
-  const mode = input.output_mode ?? "files_with_matches";
-  if (mode === "files_with_matches") args.push("--files-with-matches");
-  else if (mode === "count")         args.push("--count");
-  if (input["-i"])      args.push("--ignore-case");
-  if (input["-n"] && mode === "content") args.push("--line-number");
-  if (input.multiline)  args.push("--multiline", "--multiline-dotall");
-  const ctxC = input["-C"];
-  if (ctxC !== undefined) {
-    args.push("-C", String(ctxC));
-  } else {
-    if (input["-A"] !== undefined) args.push("-A", String(input["-A"]));
-    if (input["-B"] !== undefined) args.push("-B", String(input["-B"]));
-  }
-  if (input.glob) args.push("--glob", input.glob);
-  if (input.type) args.push("--type", input.type);
-  // Pass the pattern via -e so leading-dash patterns aren't parsed as flags.
-  args.push("-e", input.pattern, searchRoot);
-  return args;
-}
-
 type ScenarioArgs = Omit<Partial<GrepInput>, "pattern" | "path">;
 
 /**
  * Run the rg primary path. Returns sorted, path-normalized lines
  * (absolute fixtureDir prefix stripped → relative paths, matching fallback output).
+ * A file `target` (relative to fixtureDir) is searched the way GrepTool does it:
+ * rg runs in the file's directory and paths become relative to that directory.
  */
-async function rgLines(pattern: string, args: ScenarioArgs = {}): Promise<string[]> {
-  const input = tool.validate({ pattern, path: fixtureDir, ...args });
-  const result = await runRipgrep(buildRgArgs(input, fixtureDir), fixtureDir);
+async function rgLines(pattern: string, args: ScenarioArgs = {}, target?: string): Promise<string[]> {
+  const searchRoot = target ? path.join(fixtureDir, target) : fixtureDir;
+  const base = target ? path.dirname(searchRoot) : fixtureDir;
+  const input = tool.validate({ pattern, path: searchRoot, ...args });
+  const result = await runRipgrep(buildRgArgs(input, searchRoot), base);
   if (result.noMatches) return [];
-  const prefix = fixtureDir + path.sep;
+  const prefix = base + path.sep;
   return result.output
     .split("\n")
     .map((l) => l.trim())
@@ -144,9 +125,10 @@ async function rgLines(pattern: string, args: ScenarioArgs = {}): Promise<string
 /**
  * Run the JS fallback directly. Returns sorted lines.
  */
-async function fbLines(pattern: string, args: ScenarioArgs = {}): Promise<string[]> {
-  const input = tool.validate({ pattern, path: fixtureDir, ...args });
-  const raw = await runGrepFallback(input, fixtureDir);
+async function fbLines(pattern: string, args: ScenarioArgs = {}, target?: string): Promise<string[]> {
+  const searchRoot = target ? path.join(fixtureDir, target) : fixtureDir;
+  const input = tool.validate({ pattern, path: searchRoot, ...args });
+  const raw = await runGrepFallback(input, searchRoot);
   if (!raw) return [];
   return raw.split("\n").filter(Boolean).sort();
 }
@@ -264,6 +246,35 @@ describe("Grep fallback equivalence", () => {
       rgThrew = true;
     }
     expect(rgThrew).toBe(true);
+  });
+
+  // A file as the search path: both paths search just that file and print it
+  // relative to its directory once normalised.
+  it.skipIf(!hasRg)("S17: file target, files_with_matches", async () => {
+    expect(await fbLines("TODO", {}, "src/foo.ts")).toEqual(await rgLines("TODO", {}, "src/foo.ts"));
+    expect(await fbLines("TODO", {}, "src/foo.ts")).toEqual(["foo.ts"]);
+  });
+
+  it.skipIf(!hasRg)("S18: file target, content mode with -n", async () => {
+    const args: ScenarioArgs = { output_mode: "content", "-n": true };
+    expect(await fbLines("export", args, "src/foo.ts")).toEqual(await rgLines("export", args, "src/foo.ts"));
+  });
+
+  it.skipIf(!hasRg)("S19: file target, count mode with -i", async () => {
+    const args: ScenarioArgs = { output_mode: "count", "-i": true };
+    expect(await fbLines("todo", args, "src/bar.ts")).toEqual(await rgLines("todo", args, "src/bar.ts"));
+    expect(await fbLines("todo", args, "src/bar.ts")).toEqual(["bar.ts:1"]);
+  });
+
+  it.skipIf(!hasRg)("S20: file target, glob that excludes the file is ignored", async () => {
+    const args: ScenarioArgs = { glob: "**/*.md" };
+    expect(await fbLines("TODO", args, "src/foo.ts")).toEqual(await rgLines("TODO", args, "src/foo.ts"));
+    expect(await fbLines("TODO", args, "src/foo.ts")).toEqual(["foo.ts"]);
+  });
+
+  it.skipIf(!hasRg)("S21: file target, zero matches returns empty", async () => {
+    expect(await fbLines("ZZZNOMATCH_XYZ", {}, "src/foo.ts")).toEqual([]);
+    expect(await rgLines("ZZZNOMATCH_XYZ", {}, "src/foo.ts")).toEqual([]);
   });
 });
 

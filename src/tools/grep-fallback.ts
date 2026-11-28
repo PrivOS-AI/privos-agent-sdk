@@ -182,7 +182,8 @@ function renderContent(results: FileMatches[], input: GrepInput, fileLines: Map<
     }
     let prevEnd = -1;
     for (const range of ranges) {
-      if (prevEnd >= 0 && range.start > prevEnd + 1) out.push("--");
+      // rg prints the "--" group separator only when context lines were requested.
+      if ((ctxA > 0 || ctxB > 0) && prevEnd >= 0 && range.start > prevEnd + 1) out.push("--");
       for (let i = range.start; i <= range.end; i++) {
         const lineText = fc[i] ?? "";
         const isMatch = r.matches.some((m) => m.lineNo === i + 1);
@@ -203,6 +204,26 @@ function renderContent(results: FileMatches[], input: GrepInput, fileLines: Map<
 // Main fallback entry point
 // ---------------------------------------------------------------------------
 
+/** Files under a directory root, filtered by glob/type and .gitignore; paths relative to root. */
+async function listFiles(input: GrepInput, root: string): Promise<string[]> {
+  const ig = await loadGitignoreMatcher(root);
+
+  let globPattern = input.glob ?? "**/*";
+  if (input.type) {
+    const typeGlob = TYPE_GLOBS[input.type];
+    if (typeGlob) globPattern = input.glob ? `{${input.glob},${typeGlob}}` : typeGlob;
+  }
+
+  const allFiles = await fastGlob(globPattern, {
+    cwd: root,
+    dot: false,
+    onlyFiles: true,
+    followSymbolicLinks: false,
+    ignore: [".git/**", ".hg/**", ".svn/**"],
+  });
+  return allFiles.filter((f) => !ig.ignores(f));
+}
+
 export async function runGrepFallback(input: GrepInput, searchRoot: string): Promise<string> {
   const mode = input.output_mode ?? "files_with_matches";
   const flags = (input["-i"] ? "i" : "") + (input.multiline ? "ms" : "") + "g";
@@ -215,28 +236,16 @@ export async function runGrepFallback(input: GrepInput, searchRoot: string): Pro
     throw new Error(`Invalid regex: ${(err as Error).message}`);
   }
 
-  const ig = await loadGitignoreMatcher(searchRoot);
-
-  let globPattern = input.glob ?? "**/*";
-  if (input.type) {
-    const typeGlob = TYPE_GLOBS[input.type];
-    if (typeGlob) globPattern = input.glob ? `{${input.glob},${typeGlob}}` : typeGlob;
-  }
-
-  const allFiles = await fastGlob(globPattern, {
-    cwd: searchRoot,
-    dot: false,
-    onlyFiles: true,
-    followSymbolicLinks: false,
-    ignore: [".git/**", ".hg/**", ".svn/**"],
-  });
-  const files = allFiles.filter((f) => !ig.ignores(f));
+  const { baseDir, files } = (await fs.promises.stat(searchRoot)).isFile()
+    // Like rg with an explicit file target: glob, type and .gitignore filters do not apply.
+    ? { baseDir: path.dirname(searchRoot), files: [path.basename(searchRoot)] }
+    : { baseDir: searchRoot, files: await listFiles(input, searchRoot) };
 
   const results: FileMatches[] = [];
   const fileLines = new Map<string, string[]>();
 
   for (const relPath of files) {
-    const absPath = path.join(searchRoot, relPath);
+    const absPath = path.join(baseDir, relPath);
     const fm = await grepFile(absPath, relPath, re, input.multiline ?? false);
     if (fm) {
       results.push(fm);

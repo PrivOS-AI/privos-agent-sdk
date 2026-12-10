@@ -3,7 +3,7 @@ import path from "node:path";
 import { createReadStream } from "node:fs";
 import type { Tool, ToolContext, ToolResult } from "./base.js";
 import { ToolExecutionError } from "../core/errors.js";
-import { resolvePath, canonicalizePath, formatNumberedLines, truncateOutput } from "./_helpers.js";
+import { resolvePath, canonicalizePath, formatNumberedLines } from "./_helpers.js";
 
 export interface ReadInput {
   file_path: string;
@@ -40,9 +40,8 @@ const DEVICE_PREFIXES = ["/dev/zero", "/dev/random", "/dev/urandom", "/dev/stdin
 const LARGE_FILE_THRESHOLD = 1024 * 1024; // 1 MiB
 const MAX_IMAGE_SIZE = 5 * 1024 * 1024; // 5 MiB
 const BINARY_DETECT_BYTES = 8192;
-const MAX_LINE_LENGTH = 2000;
-// Per-line truncation alone permits ~4 MB (2000 lines × 2000 chars); cap the
-// whole result so a single Read can't flood the model's context.
+// Lines are shown whole; cap the whole result so a single Read can't flood the
+// model's context. A result that stops early says where to continue.
 const MAX_TOTAL_OUTPUT = 400_000;
 
 function isDevicePath(absPath: string): boolean {
@@ -56,30 +55,44 @@ function detectNullBytes(buf: Buffer): boolean {
   return false;
 }
 
-/** Truncate long lines within already-formatted output (after numbering). */
-function truncateLines(content: string): string {
-  return content
-    .split("\n")
-    .map(line => {
-      // Find the tab separator (line number prefix ends at first \t).
-      const tabIdx = line.indexOf("\t");
-      if (tabIdx === -1) return truncateOutput(line, MAX_LINE_LENGTH);
-      const prefix = line.slice(0, tabIdx + 1);
-      const body = line.slice(tabIdx + 1);
-      if (body.length <= MAX_LINE_LENGTH) return line;
-      const omitted = body.length - MAX_LINE_LENGTH;
-      return prefix + body.slice(0, MAX_LINE_LENGTH) + `… (${omitted} chars truncated)`;
-    })
-    .join("\n");
+/**
+ * Fit numbered output into MAX_TOTAL_OUTPUT and say where the file goes on.
+ * `firstLine` is the number of the first line shown, `shownLines` how many lines
+ * `formatted` holds, `totalLines` how many the file has.
+ */
+function finishOutput(formatted: string, firstLine: number, shownLines: number, totalLines: number): string {
+  let out = formatted;
+  let lastShown = firstLine + shownLines - 1;
+  if (out.length > MAX_TOTAL_OUTPUT) {
+    const cut = out.lastIndexOf("\n", MAX_TOTAL_OUTPUT);
+    if (cut > 0) {
+      out = out.slice(0, cut);
+      lastShown = firstLine + (out.match(/\n/g)?.length ?? 0);
+    } else {
+      // The first line alone is longer than one Read can show.
+      const lineLength = (out.indexOf("\n") === -1 ? out.length : out.indexOf("\n")) - out.indexOf("\t") - 1;
+      const shownChars = MAX_TOTAL_OUTPUT - out.indexOf("\t") - 1;
+      const after = totalLines - firstLine;
+      return out.slice(0, MAX_TOTAL_OUTPUT) +
+        `\n… line ${firstLine} has ${lineLength} characters, more than one Read can show (${shownChars} shown); ` +
+        `print the rest of it in parts with Bash.` +
+        (after > 0 ? ` ${after} more lines after it; continue with offset=${firstLine + 1}` : "");
+    }
+  }
+  const more = totalLines - lastShown;
+  return more > 0 ? `${out}\n… ${more} more lines; continue with offset=${lastShown + 1}` : out;
 }
 
 interface StreamReadResult {
   content: string;
-  /** Total lines scanned. Authoritative only when the whole file was read. */
+  /** Lines in the whole file. */
   totalLines: number;
 }
 
-/** Read lines [startLine, startLine+limit) from a stream, 1-indexed. */
+/**
+ * Read lines [startLine, startLine+limit) from a stream, 1-indexed, and count the file's lines.
+ * ponytail: counting scans the rest of the file after the page; stop at the page if huge files make that slow.
+ */
 async function readLinesStream(
   absPath: string,
   startLine: number,
@@ -89,7 +102,6 @@ async function readLinesStream(
   return new Promise((resolve, reject) => {
     const lines: string[] = [];
     let lineNum = 0;
-    let done = false;
     let buf = "";
 
     const stream = createReadStream(absPath, { encoding: "utf8" });
@@ -101,7 +113,6 @@ async function readLinesStream(
     signal.addEventListener("abort", onAbort, { once: true });
 
     stream.on("data", (chunk: string) => {
-      if (done) { stream.destroy(); return; }
       buf += chunk;
       let nl: number;
       while ((nl = buf.indexOf("\n")) !== -1) {
@@ -110,7 +121,6 @@ async function readLinesStream(
           lines.push(buf.slice(0, nl));
         }
         buf = buf.slice(nl + 1);
-        if (lines.length >= limit) { done = true; stream.destroy(); return; }
       }
     });
 
@@ -122,7 +132,7 @@ async function readLinesStream(
     stream.on("close", () => {
       signal.removeEventListener("abort", onAbort);
       // Handle remaining buf (file without trailing newline).
-      if (!done && buf.length > 0) {
+      if (buf.length > 0) {
         lineNum++;
         if (lineNum >= startLine && lines.length < limit) {
           lines.push(buf);
@@ -139,7 +149,9 @@ export class ReadTool implements Tool<ReadInput> {
     "Reads a file from the local filesystem. Supports text and images (PNG/JPEG/GIF/WebP). " +
     "Use absolute paths or paths relative to the working directory. By default reads up " +
     "to 2000 lines from the start; use 'offset' (1-indexed) and 'limit' for larger files. " +
-    "Lines longer than 2000 chars are truncated. Always Read a file before Editing it.";
+    "Lines are shown whole. One call shows at most 400,000 characters; a result that stops before " +
+    "the end of the file ends with how many lines follow and the offset to continue with. " +
+    "Always Read a file before Editing it.";
   readonly input_schema = SCHEMA;
   readonly scope = "read" as const;
   readonly parallelSafe = true;
@@ -266,6 +278,7 @@ export class ReadTool implements Tool<ReadInput> {
 
     // Read content.
     let rawLines: string;
+    let totalLines: number;
     const useStreaming = offset > 1 || stat.size > LARGE_FILE_THRESHOLD;
     if (useStreaming) {
       let result: StreamReadResult;
@@ -288,6 +301,7 @@ export class ReadTool implements Tool<ReadInput> {
         );
       }
       rawLines = result.content;
+      totalLines = result.totalLines;
     } else {
       // Fast path: read whole file and slice.
       let text: string;
@@ -302,6 +316,7 @@ export class ReadTool implements Tool<ReadInput> {
       // Remove phantom trailing empty from trailing newline.
       if (allLines.at(-1) === "") allLines.pop();
       rawLines = allLines.slice(offset - 1, offset - 1 + limit).join("\n");
+      totalLines = allLines.length;
     }
 
     ctx.fileReadTracker.markRead(absPath);
@@ -313,11 +328,11 @@ export class ReadTool implements Tool<ReadInput> {
       };
     }
 
-    const formatted = formatNumberedLines(rawLines, offset);
-    const truncated = truncateOutput(truncateLines(formatted), MAX_TOTAL_OUTPUT);
+    const shownLines = Math.min(limit, totalLines - offset + 1);
+    const content = finishOutput(formatNumberedLines(rawLines, offset), offset, shownLines, totalLines);
 
     return {
-      content: truncated,
+      content,
       summary: this.summarize(input),
     };
   }

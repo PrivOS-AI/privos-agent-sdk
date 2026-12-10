@@ -128,16 +128,15 @@ describe("ReadTool — happy path", () => {
     expect(result.content).toBe("<file is empty>");
   });
 
-  test("long line is truncated with marker", async () => {
-    const file = path.join(tmpDir, "longline.ts");
-    const longLine = "x".repeat(2100);
+  test("a long line is shown whole", async () => {
+    const file = path.join(tmpDir, "longline.md");
+    const longLine = "a".repeat(4450) + "PROCEDURE" + "b".repeat(20537 - 4459);
     fs.writeFileSync(file, longLine + "\nnormal\n");
-    const ctx = makeCtx(tmpDir);
-    const result = await tool.execute({ file_path: file }, ctx);
+    const result = await tool.execute({ file_path: file }, makeCtx(tmpDir));
     expect(result.is_error).toBeUndefined();
-    expect(result.content as string).toContain("chars truncated");
-    // normal line is not truncated
-    expect(result.content as string).toContain("     2\tnormal");
+    const content = result.content as string;
+    expect(content).toBe(`     1\t${longLine}\n     2\tnormal`);
+    expect(content).not.toContain("truncated");
   });
 
   test("relative path resolved against cwd", async () => {
@@ -146,6 +145,63 @@ describe("ReadTool — happy path", () => {
     const result = await tool.execute({ file_path: "rel.ts" }, ctx);
     expect(result.is_error).toBeUndefined();
     expect(result.content).toContain("hello");
+  });
+});
+
+describe("ReadTool — where a partial result goes on", () => {
+  let tmpDir: string;
+  const tool = new ReadTool();
+  beforeEach(() => { tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "read-more-")); });
+  afterEach(() => { fs.rmSync(tmpDir, { recursive: true, force: true }); });
+  const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+
+  test("a file longer than the default page ends with the line count and the next offset", async () => {
+    const file = path.join(tmpDir, "long.txt");
+    fs.writeFileSync(file, lines(2500));
+    const content = (await tool.execute({ file_path: file }, makeCtx(tmpDir))).content as string;
+    expect(content).toContain("  2000\tline 2000\n");
+    expect(content.endsWith("\n… 500 more lines; continue with offset=2001")).toBe(true);
+    // The next page reads to the end, without a note.
+    const next = (await tool.execute({ file_path: file, offset: 2001 }, makeCtx(tmpDir))).content as string;
+    expect(next.startsWith("  2001\tline 2001")).toBe(true);
+    expect(next.endsWith("  2500\tline 2500")).toBe(true);
+  });
+
+  test("the streaming path (offset with limit) counts the lines after the page", async () => {
+    const file = path.join(tmpDir, "long.txt");
+    fs.writeFileSync(file, lines(30));
+    const content = (await tool.execute({ file_path: file, offset: 5, limit: 10 }, makeCtx(tmpDir))).content as string;
+    expect(content.endsWith("    14\tline 14\n… 16 more lines; continue with offset=15")).toBe(true);
+  });
+
+  test("a file that ends exactly at the page has no note", async () => {
+    const file = path.join(tmpDir, "exact.txt");
+    fs.writeFileSync(file, lines(2000));
+    const content = (await tool.execute({ file_path: file }, makeCtx(tmpDir))).content as string;
+    expect(content.endsWith("  2000\tline 2000")).toBe(true);
+    expect(content).not.toContain("more lines");
+  });
+
+  test("the 400,000-character cap stops at a whole line and says where to go on", async () => {
+    const file = path.join(tmpDir, "wide.txt");
+    const row = "w".repeat(10_000);
+    fs.writeFileSync(file, Array.from({ length: 100 }, () => row).join("\n") + "\n");
+    const content = (await tool.execute({ file_path: file }, makeCtx(tmpDir))).content as string;
+    expect(content.length).toBeLessThan(400_100);
+    // 39 numbered lines of 10,008 characters fit; the 40th would pass the cap.
+    expect(content).toContain(`    39\t${row}\n… 61 more lines; continue with offset=40`);
+    expect(content).not.toContain("    40\t");
+  });
+
+  test("a single line longer than the cap says to print the rest with Bash", async () => {
+    const file = path.join(tmpDir, "oneline.json");
+    fs.writeFileSync(file, "x".repeat(450_000) + "\nnext\n");
+    const content = (await tool.execute({ file_path: file }, makeCtx(tmpDir))).content as string;
+    expect(content.startsWith("     1\txxx")).toBe(true);
+    expect(content).toContain(
+      "\n… line 1 has 450000 characters, more than one Read can show (399993 shown); " +
+      "print the rest of it in parts with Bash. 1 more lines after it; continue with offset=2",
+    );
   });
 });
 

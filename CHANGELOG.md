@@ -2,6 +2,19 @@
 
 All notable changes to `@privos_ai/privos-agent-sdk` are documented here.
 
+## [0.6.3] — 2026-12-10
+
+### Fixed
+
+- `Read` cut every line at 2,000 characters (`… (N chars truncated)`), and no `offset` or `limit` reached the
+  rest of the line. Lines are now shown whole; the 400,000-character cap per call stays.
+- `Read` stopped at its page (2,000 lines by default, or `limit`) without saying that the file goes on. A result
+  that stops before the end of the file now ends with `… <N> more lines; continue with offset=<k>`. When the
+  400,000-character cap stops it, the result ends at a whole line with the same note. A single line longer than
+  the cap is shown up to the cap, followed by `… line <k> has <n> characters, more than one Read can show
+  (<m> shown); print the rest of it in parts with Bash.` and, if lines follow, where to continue.
+- The `Read` tool description says this instead of "Lines longer than 2000 chars are truncated."
+
 ## [0.6.2] — 2026-11-28
 
 ### Added

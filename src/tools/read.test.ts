@@ -203,6 +203,34 @@ describe("ReadTool — where a partial result goes on", () => {
       "print the rest of it in parts with Bash. 1 more lines after it; continue with offset=2",
     );
   });
+
+  test("a long stretch without a newline after the page is counted in linear time", async () => {
+    // 2 MiB takes the streaming path; 64 MiB with no newline after the page.
+    const file = path.join(tmpDir, "tail.txt");
+    fs.writeFileSync(file, lines(3) + "z".repeat(64 * 1024 * 1024) + "\nlast\n");
+    const started = Date.now();
+    const content = (await tool.execute({ file_path: file, limit: 2 }, makeCtx(tmpDir))).content as string;
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(content).toBe("     1\tline 1\n     2\tline 2\n… 3 more lines; continue with offset=3");
+  });
+
+  test("a streamed first line longer than the cap reports its whole length", async () => {
+    // 3 MiB of 3-byte characters in one line, then two short lines.
+    const file = path.join(tmpDir, "wide-utf8.txt");
+    fs.writeFileSync(file, "\u00e9".repeat(1_000_000) + "\u4e2d".repeat(1_000_000) + "\nb\nc\n");
+    const content = (await tool.execute({ file_path: file }, makeCtx(tmpDir))).content as string;
+    expect(content.length).toBeLessThan(400_300);
+    expect(content).toContain("\n… line 1 has 2000000 characters, more than one Read can show (399993 shown); ");
+    expect(content.endsWith("2 more lines after it; continue with offset=2")).toBe(true);
+  });
+
+  test("a streamed page past the cap stops at a whole line", async () => {
+    const file = path.join(tmpDir, "wide-stream.txt");
+    const row = "w".repeat(10_000);
+    fs.writeFileSync(file, Array.from({ length: 300 }, () => row).join("\n") + "\n");
+    const content = (await tool.execute({ file_path: file, offset: 2 }, makeCtx(tmpDir))).content as string;
+    expect(content).toContain(`    40\t${row}\n… 260 more lines; continue with offset=41`);
+  });
 });
 
 describe("ReadTool — errors", () => {

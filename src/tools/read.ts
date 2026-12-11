@@ -58,9 +58,16 @@ function detectNullBytes(buf: Buffer): boolean {
 /**
  * Fit numbered output into MAX_TOTAL_OUTPUT and say where the file goes on.
  * `firstLine` is the number of the first line shown, `shownLines` how many lines
- * `formatted` holds, `totalLines` how many the file has.
+ * `formatted` holds, `totalLines` how many the file has, `firstLineChars` how long the
+ * first line is in the file (the page text may stop inside it).
  */
-function finishOutput(formatted: string, firstLine: number, shownLines: number, totalLines: number): string {
+function finishOutput(
+  formatted: string,
+  firstLine: number,
+  shownLines: number,
+  totalLines: number,
+  firstLineChars: number,
+): string {
   let out = formatted;
   let lastShown = firstLine + shownLines - 1;
   if (out.length > MAX_TOTAL_OUTPUT) {
@@ -70,11 +77,10 @@ function finishOutput(formatted: string, firstLine: number, shownLines: number, 
       lastShown = firstLine + (out.match(/\n/g)?.length ?? 0);
     } else {
       // The first line alone is longer than one Read can show.
-      const lineLength = (out.indexOf("\n") === -1 ? out.length : out.indexOf("\n")) - out.indexOf("\t") - 1;
       const shownChars = MAX_TOTAL_OUTPUT - out.indexOf("\t") - 1;
       const after = totalLines - firstLine;
       return out.slice(0, MAX_TOTAL_OUTPUT) +
-        `\n… line ${firstLine} has ${lineLength} characters, more than one Read can show (${shownChars} shown); ` +
+        `\n… line ${firstLine} has ${firstLineChars} characters, more than one Read can show (${shownChars} shown); ` +
         `print the rest of it in parts with Bash.` +
         (after > 0 ? ` ${after} more lines after it; continue with offset=${firstLine + 1}` : "");
     }
@@ -87,11 +93,28 @@ interface StreamReadResult {
   content: string;
   /** Lines in the whole file. */
   totalLines: number;
+  /** Characters in the first line of the page, counted whole even where `content` stops early. */
+  firstLineChars: number;
+}
+
+const NL = 0x0a;
+// Bytes of page text kept: enough for MAX_TOTAL_OUTPUT characters at 4 bytes each.
+const PAGE_BYTE_CAP = MAX_TOTAL_OUTPUT * 4 + 8;
+
+/** Length, as a JS string, of the UTF-8 text in buf[start, end): a 4-byte sequence is 2 units. */
+function countUtf8Chars(buf: Buffer, start: number, end: number): number {
+  let n = 0;
+  for (let i = start; i < end; i++) {
+    const b = buf[i]!;
+    if ((b & 0xc0) !== 0x80) n += b >= 0xf0 ? 2 : 1;
+  }
+  return n;
 }
 
 /**
  * Read lines [startLine, startLine+limit) from a stream, 1-indexed, and count the file's lines.
- * ponytail: counting scans the rest of the file after the page; stop at the page if huge files make that slow.
+ * Works on bytes: lines outside the page are only counted, and page text stops at
+ * PAGE_BYTE_CAP, so a long stretch without a newline costs linear time and no memory.
  */
 async function readLinesStream(
   absPath: string,
@@ -101,10 +124,21 @@ async function readLinesStream(
 ): Promise<StreamReadResult> {
   return new Promise((resolve, reject) => {
     const lines: string[] = [];
-    let lineNum = 0;
-    let buf = "";
+    let lineNum = 0; // completed lines
+    let open = false; // bytes seen since the last newline
+    let cur: Buffer[] = [];
+    let stored = 0;
+    let firstLineChars = 0;
 
-    const stream = createReadStream(absPath, { encoding: "utf8" });
+    const inPage = () => lineNum + 1 >= startLine && lines.length < limit;
+    const endLine = () => {
+      if (inPage() && (cur.length > 0 || stored < PAGE_BYTE_CAP)) lines.push(Buffer.concat(cur).toString("utf8"));
+      cur = [];
+      lineNum++;
+      open = false;
+    };
+
+    const stream = createReadStream(absPath);
 
     const onAbort = () => {
       stream.destroy();
@@ -112,15 +146,23 @@ async function readLinesStream(
     };
     signal.addEventListener("abort", onAbort, { once: true });
 
-    stream.on("data", (chunk: string) => {
-      buf += chunk;
-      let nl: number;
-      while ((nl = buf.indexOf("\n")) !== -1) {
-        lineNum++;
-        if (lineNum >= startLine && lines.length < limit) {
-          lines.push(buf.slice(0, nl));
+    stream.on("data", (chunk: Buffer) => {
+      let pos = 0;
+      while (pos < chunk.length) {
+        const nl = chunk.indexOf(NL, pos);
+        const end = nl === -1 ? chunk.length : nl;
+        if (end > pos) open = true;
+        if (inPage()) {
+          if (lineNum + 1 === startLine) firstLineChars += countUtf8Chars(chunk, pos, end);
+          const take = Math.min(end - pos, PAGE_BYTE_CAP - stored);
+          if (take > 0) {
+            cur.push(Buffer.from(chunk.subarray(pos, pos + take)));
+            stored += take;
+          }
         }
-        buf = buf.slice(nl + 1);
+        if (nl === -1) break;
+        endLine();
+        pos = nl + 1;
       }
     });
 
@@ -131,14 +173,9 @@ async function readLinesStream(
 
     stream.on("close", () => {
       signal.removeEventListener("abort", onAbort);
-      // Handle remaining buf (file without trailing newline).
-      if (buf.length > 0) {
-        lineNum++;
-        if (lineNum >= startLine && lines.length < limit) {
-          lines.push(buf);
-        }
-      }
-      resolve({ content: lines.join("\n"), totalLines: lineNum });
+      // A last line without a trailing newline.
+      if (open) endLine();
+      resolve({ content: lines.join("\n"), totalLines: lineNum, firstLineChars });
     });
   });
 }
@@ -279,6 +316,7 @@ export class ReadTool implements Tool<ReadInput> {
     // Read content.
     let rawLines: string;
     let totalLines: number;
+    let firstLineChars: number;
     const useStreaming = offset > 1 || stat.size > LARGE_FILE_THRESHOLD;
     if (useStreaming) {
       let result: StreamReadResult;
@@ -302,6 +340,7 @@ export class ReadTool implements Tool<ReadInput> {
       }
       rawLines = result.content;
       totalLines = result.totalLines;
+      firstLineChars = result.firstLineChars;
     } else {
       // Fast path: read whole file and slice.
       let text: string;
@@ -317,6 +356,7 @@ export class ReadTool implements Tool<ReadInput> {
       if (allLines.at(-1) === "") allLines.pop();
       rawLines = allLines.slice(offset - 1, offset - 1 + limit).join("\n");
       totalLines = allLines.length;
+      firstLineChars = allLines[offset - 1]?.length ?? 0;
     }
 
     ctx.fileReadTracker.markRead(absPath);
@@ -329,7 +369,7 @@ export class ReadTool implements Tool<ReadInput> {
     }
 
     const shownLines = Math.min(limit, totalLines - offset + 1);
-    const content = finishOutput(formatNumberedLines(rawLines, offset), offset, shownLines, totalLines);
+    const content = finishOutput(formatNumberedLines(rawLines, offset), offset, shownLines, totalLines, firstLineChars);
 
     return {
       content,

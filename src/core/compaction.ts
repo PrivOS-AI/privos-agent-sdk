@@ -143,6 +143,8 @@ export async function summarizeWithProvider(
 // into a single synthetic user message at the head of the returned array.
 // ---------------------------------------------------------------------------
 
+const SUMMARY_HEAD = "<summary of earlier conversation>";
+
 export const defaultCompaction: CompactionStrategy = {
   id: "default-keep-recent-10",
 
@@ -168,10 +170,64 @@ export const defaultCompaction: CompactionStrategy = {
 
     const summaryMessage: Message = {
       role: "user",
-      content: [{ type: "text", text: `<summary of earlier conversation>\n\n${summaryText}` }],
+      content: [{ type: "text", text: `${SUMMARY_HEAD}\n\n${summaryText}` }],
     };
 
     return stripResponseChaining([summaryMessage, ...recent]);
+  },
+};
+
+// ---------------------------------------------------------------------------
+// keepFirstMessageCompaction: like the default, but the session's first user
+// message (a host's role instruction, room context and task) survives word for
+// word. The summary rides as one more text block on that message, so the view
+// never holds two user messages in a row. A first message larger than a quarter
+// of the window compacts as the default does.
+// ---------------------------------------------------------------------------
+
+/** Window assumed when the host configured none. */
+const FALLBACK_WINDOW_TOKENS = 200_000;
+
+function isSummaryBlock(block: Message["content"][number] | undefined): boolean {
+  return block?.type === "text" && block.text.startsWith(SUMMARY_HEAD);
+}
+
+export const keepFirstMessageCompaction: CompactionStrategy = {
+  id: "keep-first-message-recent-10",
+
+  async compact(ctx: CompactionContext): Promise<Message[]> {
+    const { messages, provider, model, maxOutputTokens, contextWindow, signal, usageReport } = ctx;
+    const head = messages[0];
+    if (head?.role !== "user") return defaultCompaction.compact(ctx);
+    // The first message as the host sent it, without a summary an earlier compaction added.
+    const original = isSummaryBlock(head.content.at(-1)) ? head.content.slice(0, -1) : head.content;
+    // ponytail: 4 characters per token; a tokenizer if a bound case lands close to the line.
+    const headTokens = JSON.stringify(original).length / 4;
+    if (original.length === 0 || headTokens > (contextWindow ?? FALLBACK_WINDOW_TOKENS) / 4) {
+      return defaultCompaction.compact(ctx);
+    }
+
+    const recent = lastNTurnBoundaries(messages, 10);
+    const older = messages.slice(0, messages.length - recent.length);
+    // Only the first message is older than the kept turns — nothing to condense.
+    if (older.length <= 1) return messages;
+
+    const budget = resolveOutputTokenBudget(4096, maxOutputTokens, contextWindow)!;
+    let summaryText: string;
+    try {
+      const summary = await summarizeWithProvider(provider, model, older, signal, budget);
+      summaryText = summary.text;
+      if (usageReport) usageReport.usage = summary.usage;
+    } catch (err) {
+      if (!(err instanceof ContextLengthError)) throw err;
+      summaryText = `${older.length - 1} earlier messages were dropped: they exceeded the model's context window and could not be summarized.`;
+    }
+
+    const kept: Message = {
+      ...head,
+      content: [...original, { type: "text", text: `${SUMMARY_HEAD}\n\n${summaryText}` }],
+    };
+    return stripResponseChaining([kept, ...recent]);
   },
 };
 

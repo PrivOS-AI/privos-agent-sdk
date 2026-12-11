@@ -2,6 +2,31 @@
 
 All notable changes to `@privos_ai/privos-agent-sdk` are documented here.
 
+## [0.6.3] — 2026-12-11
+
+### Added
+
+- `keepFirstMessageCompaction`, a compaction strategy exported from the main entry. It works like the default
+  (the last 10 assistant turns stay, everything before them is summarized), but the session's first user message
+  survives word for word; the summary is added to it as one more text block. A host whose first message carries
+  the role instruction and the task sets `compaction: keepFirstMessageCompaction`. A first message larger than a
+  quarter of the context window (estimated at 4 characters per token; 200,000 tokens assumed when no window is
+  configured) compacts as the default does.
+
+### Fixed
+
+- `Read` counted the lines after its page by building one string of the rest of the file, so a long stretch
+  without a newline took quadratic time and, at V8's string limit, crashed the host. The streaming path now works
+  on bytes: lines outside the page are only counted, and page text stops at what one call can show.
+- `Read` cut every line at 2,000 characters (`… (N chars truncated)`), and no `offset` or `limit` reached the
+  rest of the line. Lines are now shown whole; the 400,000-character cap per call stays.
+- `Read` stopped at its page (2,000 lines by default, or `limit`) without saying that the file goes on. A result
+  that stops before the end of the file now ends with `… <N> more lines; continue with offset=<k>`. When the
+  400,000-character cap stops it, the result ends at a whole line with the same note. A single line longer than
+  the cap is shown up to the cap, followed by `… line <k> has <n> characters, more than one Read can show
+  (<m> shown); print the rest of it in parts with Bash.` and, if lines follow, where to continue.
+- The `Read` tool description says this instead of "Lines longer than 2000 chars are truncated."
+
 ## [0.6.2] — 2026-11-28
 
 ### Added

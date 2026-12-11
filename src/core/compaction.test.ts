@@ -9,6 +9,7 @@ import { getAgentInternals } from "./agent.js";
 import {
   lastNTurnBoundaries,
   defaultCompaction,
+  keepFirstMessageCompaction,
   maybeCompact,
   runForcedCompaction,
   stripResponseChaining,
@@ -200,6 +201,82 @@ describe("defaultCompaction.compact", () => {
     expect(result.length).toBe(1 + recent.length);
     // The last message in result should be the last message in msgs
     expect(result[result.length - 1]).toBe(msgs[msgs.length - 1]);
+  });
+});
+
+describe("keepFirstMessageCompaction.compact", () => {
+  const summaryScript = (text: string) => ({
+    events: [
+      { type: "message_start" as const, model: "test-model" as const },
+      { type: "text_delta" as const, text },
+      { type: "message_end" as const, stop_reason: "end_turn" as const, usage: { input_tokens: 100, output_tokens: 10 } },
+    ],
+  });
+  /** Messages of every request the provider received. */
+  const record = (provider: MockProvider) => {
+    const seen: Message[][] = [];
+    const stream = provider.stream.bind(provider);
+    provider.stream = (req) => { seen.push(req.messages); return stream(req); };
+    return seen;
+  };
+  const run = (provider: MockProvider, messages: Message[], contextWindow?: number) =>
+    keepFirstMessageCompaction.compact({
+      messages,
+      provider,
+      model: "test-model",
+      ...(contextWindow !== undefined && { contextWindow }),
+      signal: new AbortController().signal,
+    });
+
+  it("keeps the first user message word for word and adds the summary to it", async () => {
+    const provider = new MockProvider();
+    provider.enqueue(summaryScript("First summary."));
+    const seen = record(provider);
+    const msgs = buildHistory(15);
+    msgs[0] = makeMsg("user", "ROLE: you are the reviewer. TASK: review the lease.");
+    const result = await run(provider, msgs);
+
+    const recent = lastNTurnBoundaries(msgs, 10);
+    expect(result.length).toBe(1 + recent.length);
+    expect(result[0]!.role).toBe("user");
+    expect(result[0]!.content[0]).toEqual(msgs[0]!.content[0]!);
+    const summary = result[0]!.content[1] as { type: string; text: string };
+    expect(summary.text).toBe("<summary of earlier conversation>\n\nFirst summary.");
+    expect(result[1]!.role).toBe("assistant");
+    // The summarizer read the first message too.
+    expect(seen[0]![0]).toBe(msgs[0]!);
+  });
+
+  it("a second compaction keeps the original first message and replaces the old summary", async () => {
+    const provider = new MockProvider();
+    provider.enqueue(summaryScript("First summary."));
+    provider.enqueue(summaryScript("Second summary."));
+    const msgs = buildHistory(15);
+    msgs[0] = makeMsg("user", "ROLE + TASK");
+    const once = await run(provider, msgs);
+    const twice = await run(provider, [...once, ...buildHistory(12).slice(1)]);
+
+    expect(twice[0]!.content.length).toBe(2);
+    expect(twice[0]!.content[0]).toEqual(msgs[0]!.content[0]!);
+    expect((twice[0]!.content[1] as { text: string }).text).toBe("<summary of earlier conversation>\n\nSecond summary.");
+  });
+
+  it("a first message over a quarter of the window compacts as the default does", async () => {
+    const provider = new MockProvider();
+    provider.enqueue(summaryScript("Everything."));
+    const msgs = buildHistory(15);
+    msgs[0] = makeMsg("user", "r".repeat(8_100)); // ~2,025 tokens > 8,000 / 4
+    const result = await run(provider, msgs, 8_000);
+    expect(result[0]!.content.length).toBe(1);
+    expect((result[0]!.content[0] as { text: string }).text).toBe("<summary of earlier conversation>\n\nEverything.");
+  });
+
+  it("returns messages unchanged when only the first message is older than the kept turns", async () => {
+    const provider = new MockProvider();
+    const seen = record(provider);
+    const msgs = [makeMsg("user", "task"), ...buildHistory(10).slice(1)];
+    expect(await run(provider, msgs)).toBe(msgs);
+    expect(seen.length).toBe(0);
   });
 });
 

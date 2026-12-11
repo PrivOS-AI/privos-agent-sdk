@@ -10,5 +10,6 @@ export {
   type CompactionStrategy,
   type CompactionContext,
   defaultCompaction,
+  keepFirstMessageCompaction,
   stripResponseChaining,
 } from "./compaction.js";

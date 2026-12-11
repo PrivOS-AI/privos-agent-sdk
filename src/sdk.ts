@@ -60,6 +60,7 @@ export {
 
 // Compaction strategy (importable from the main entry for ergonomics).
 export type { CompactionStrategy } from "./core/compaction.js";
+export { keepFirstMessageCompaction } from "./core/compaction.js";
 
 // Config-file loading (opt-in; the SDK never calls loadConfig automatically).
 export { loadConfig } from "./config/loader.js";

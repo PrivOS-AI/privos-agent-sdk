@@ -204,8 +204,9 @@ describe("ReadTool — where a partial result goes on", () => {
     );
   });
 
-  test("a long stretch without a newline after the page is counted in linear time", async () => {
-    // 2 MiB takes the streaming path; 64 MiB with no newline after the page.
+  test("a long stretch without a newline after the page is counted", async () => {
+    // 64 MiB with no newline after the page (streaming path). Under Bun the old string-building
+    // count also passes (JSC ropes); on Node it took 5.9 s here against 30 ms now.
     const file = path.join(tmpDir, "tail.txt");
     fs.writeFileSync(file, lines(3) + "z".repeat(64 * 1024 * 1024) + "\nlast\n");
     const started = Date.now();

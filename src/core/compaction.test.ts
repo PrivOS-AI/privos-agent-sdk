@@ -13,6 +13,7 @@ import {
   maybeCompact,
   runForcedCompaction,
   stripResponseChaining,
+  withSummaryRequest,
 } from "./compaction.js";
 import type { Message } from "./types.js";
 import type { CompactionStrategy, CompactionContext } from "./compaction.js";
@@ -245,6 +246,36 @@ describe("keepFirstMessageCompaction.compact", () => {
     expect(result[1]!.role).toBe("assistant");
     // The summarizer read the first message too.
     expect(seen[0]![0]).toBe(msgs[0]!);
+  });
+
+  it("the summary request ends on the instruction to summarize, after the last tool result", async () => {
+    const provider = new MockProvider();
+    provider.enqueue(summaryScript("Summary."));
+    const seen = record(provider);
+    const msgs = buildHistory(15);
+    msgs[0] = makeMsg("user", "ROLE + TASK");
+    const before = JSON.stringify(msgs);
+    await run(provider, msgs);
+
+    const sent = seen[0]!;
+    const older = msgs.slice(0, msgs.length - lastNTurnBoundaries(msgs, 10).length);
+    expect(sent.length).toBe(older.length);
+    const last = sent.at(-1)!;
+    expect(last.role).toBe("user");
+    expect(last.content.slice(0, -1)).toEqual(older.at(-1)!.content);
+    const ask = last.content.at(-1) as { type: string; text: string };
+    expect(ask.type).toBe("text");
+    expect(ask.text.startsWith("Summarize the conversation so far.")).toBe(true);
+    expect(JSON.stringify(msgs)).toBe(before); // the session's messages are not changed
+  });
+
+  it("after an assistant message the instruction is a user message of its own", () => {
+    const older = [makeMsg("user", "task"), makeMsg("assistant", "working")];
+    const out = withSummaryRequest(older);
+    expect(out.length).toBe(3);
+    expect(out[2]!.role).toBe("user");
+    expect((out[2]!.content[0] as { text: string }).text.startsWith("Summarize the conversation so far.")).toBe(true);
+    expect(older.length).toBe(2);
   });
 
   it("a second compaction keeps the original first message and replaces the old summary", async () => {

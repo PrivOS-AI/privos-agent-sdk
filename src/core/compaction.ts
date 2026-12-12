@@ -109,6 +109,20 @@ const SUMMARY_PROMPT = `Summarize the conversation so far. Capture:
 - Open questions and current task state
 Keep it factual and dense. Omit greetings, restated goals, and meta commentary.`;
 
+/**
+ * The conversation to summarize, ending on the request to summarize it. Without that last turn a model answers the
+ * conversation's own last turn (a tool result, as a rule) and goes on with the task instead of summarizing: the
+ * system text alone did not hold on either lawdev route (12.12.2026). The instruction joins the last user message
+ * as one more text block, so no two user messages follow each other; after an assistant message it is a user
+ * message of its own. Input messages are not mutated.
+ */
+export function withSummaryRequest(older: Message[]): Message[] {
+  const ask = { type: "text" as const, text: SUMMARY_PROMPT };
+  const last = older.at(-1);
+  if (last?.role === "user") return [...older.slice(0, -1), { ...last, content: [...last.content, ask] }];
+  return [...older, { role: "user", content: [ask] }];
+}
+
 export async function summarizeWithProvider(
   provider: BaseProvider,
   model: ModelId,
@@ -120,7 +134,7 @@ export async function summarizeWithProvider(
     model,
     system: [{ type: "text", text: SUMMARY_PROMPT, cacheable: false }],
     tools: [],
-    messages: older,
+    messages: withSummaryRequest(older),
     max_output_tokens: maxOutputTokens,
     signal,
     cache_prompt: false,

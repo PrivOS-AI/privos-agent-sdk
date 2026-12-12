@@ -2,6 +2,17 @@
 
 All notable changes to `@privos_ai/privos-agent-sdk` are documented here.
 
+## [0.6.4] — 2026-12-12
+
+### Fixed
+
+- Compaction asked for its summary only in the system text, and the conversation it sent ended on the session's own
+  last turn, as a rule a tool result. Models answered that turn and went on with the task: the "summary" was a
+  next step or a tool call in the model's own markup (seen on both lawdev routes). The summary request now ends on
+  the instruction to summarize, added to the last user message as one more text block (or as a user message of its
+  own after an assistant message). Both `defaultCompaction` and `keepFirstMessageCompaction` use it; the session's
+  messages are not changed.
+
 ## [0.6.3] — 2026-12-11
 
 ### Added

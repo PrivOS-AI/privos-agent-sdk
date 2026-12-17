@@ -41,7 +41,7 @@ import {
   type SystemBlock,
   type ThinkingConfig,
 } from "./base.js";
-import { readRetryAfter, readStatus } from "./http-error-fields.js";
+import { isContextOverflow, readRetryAfter, readStatus } from "./http-error-fields.js";
 import { sanitizeLoneSurrogates } from "./lone-surrogates.js";
 import { withRetryableStream } from "./retry.js";
 import { tolerantSseFetch, type MalformedEventHandler } from "./sse-tolerance.js";
@@ -362,14 +362,12 @@ export function mapAnthropicError(err: unknown): PrivOSAgentError {
       cause: err,
     });
   }
+  // Only genuine context-overflow messages (see isContextOverflow): a broad match would turn unrelated 400s such as
+  // thinking-budget rejections into a wasted forced compaction + retry.
+  if (isContextOverflow(status, message)) {
+    return new ContextLengthError(message, { cause: err });
+  }
   if (status === 400) {
-    // Narrow match: only genuine context-overflow messages. A broad regex
-    // (matching "max_tokens", "context", etc.) misclassifies unrelated 400s
-    // such as thinking-budget rejections (`budget_tokens >= max_tokens`) as
-    // ContextLengthError, triggering a wasted forced compaction + retry.
-    if (/prompt is too long|maximum context length/i.test(message)) {
-      return new ContextLengthError(message, { cause: err });
-    }
     return new ProviderError(message, {
       status,
       retryable: false,

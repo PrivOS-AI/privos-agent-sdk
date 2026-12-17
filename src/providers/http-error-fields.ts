@@ -45,3 +45,18 @@ export function readRetryAfter(err: unknown): number | undefined {
   }
   return undefined;
 }
+
+/**
+ * Messages that say the prompt does not fit the model's context window, as providers word them directly or through a
+ * LiteLLM proxy (MiniMax: "context window exceeds limit (2013)"). Compaction fixes these, so they map to
+ * ContextLengthError. Never matched: an output cap ("maximum allowed number of output tokens", `budget_tokens >=
+ * max_tokens`), a quota or rate limit (429, gated out by status), or MiniMax's other 2013 error ("tool call result does
+ * not follow tool call"): compacting cannot fix any of them.
+ */
+const CONTEXT_OVERFLOW_RE =
+  /prompt is too long|maximum context length|context window exceeds|exceeds the context window|context_length_exceeded|ContextWindowExceededError|input length and max_tokens exceed context limit|prompt exceeds max length|exceeded model token limit|input token count .{0,40}exceeds the maximum|range of input length should be|input is too long|request too large|request_too_large/i;
+
+/** A 400 or 413 whose message says the prompt did not fit the context window. */
+export function isContextOverflow(status: number | undefined, message: string): boolean {
+  return (status === 400 || status === 413) && CONTEXT_OVERFLOW_RE.test(message);
+}

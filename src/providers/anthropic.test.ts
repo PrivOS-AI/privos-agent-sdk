@@ -418,6 +418,27 @@ describe("mapAnthropicError", () => {
     });
     expect(err).toBeInstanceOf(ContextLengthError);
   });
+  // Incident 2026-12-17: MiniMax through LiteLLM, verbatim. It must trigger compaction, not end the thread.
+  const MINIMAX_OVERFLOW = `400 {"type":"error","error":{"type":"invalid_request_error","message":"litellm.BadRequestError: AnthropicException - {\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"invalid_request_error\\",\\"message\\":\\"invalid params, context window exceeds limit (2013)\\"},\\"request_id\\":\\"[REDACTED]\\"}\\n\\nLiteLLM: model group 'minimax-granic' failed with the error above and no fallback model group was found for it, so the request was not retried on another model."}}`;
+  it.each([
+    MINIMAX_OVERFLOW,
+    "input length and max_tokens exceed context limit: 190000 + 64000 > 200000, decrease input length or max_tokens",
+    "litellm.ContextWindowExceededError: litellm.BadRequestError: prompt too large",
+    "Prompt exceeds max length",
+    "Invalid request: Your request exceeded model token limit: 262144",
+    "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+    "Range of input length should be [1, 98304]",
+  ])("400 context overflow %# → ContextLengthError", (message) => {
+    expect(mapAnthropicError({ status: 400, message })).toBeInstanceOf(ContextLengthError);
+  });
+  it.each([
+    [400, 'invalid params, tool call result does not follow tool call (2013)'],
+    [400, "max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens for this model"],
+    [400, "thinking.budget_tokens: must be less than max_tokens"],
+    [429, "AccountQuotaExceeded: You have exceeded the weekly usage quota"],
+  ])("%i %s → not ContextLengthError", (status, message) => {
+    expect(mapAnthropicError({ status, message })).not.toBeInstanceOf(ContextLengthError);
+  });
   it("400 other → ProviderError non-retryable", () => {
     const err = mapAnthropicError({ status: 400, message: "bad input" });
     expect(err).toBeInstanceOf(ProviderError);

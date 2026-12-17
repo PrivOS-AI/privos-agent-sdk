@@ -5,7 +5,7 @@ import { FileReadTracker } from "../tools/file-tracker.js";
 import { runLoop } from "./loop.js";
 import type { Agent } from "./agent.js";
 import type { InvokedSkillRecord, Message, SkillOverlay, Usage } from "./types.js";
-import type { SessionRecord, SessionStore } from "../sessions/store.js";
+import type { SessionRecord, SessionStore, StoredMessage } from "../sessions/store.js";
 import type { CompactionEvent, Event, HookErrorEvent } from "./events.js";
 import type { EffortLevel, SystemBlock, ThinkingConfig } from "../providers/base.js";
 import type { ToolRegistry } from "../tools/registry.js";
@@ -34,6 +34,11 @@ export interface SessionInternal {
   providerView: Message[];
   /** Full message history — always all messages, including pre-compaction ones. */
   fullHistory: Message[];
+  /**
+   * The last message stored for this session, which a saved compaction is anchored to. Undefined when nothing was
+   * stored yet or a custom store did not return what it stored; no compaction is saved then.
+   */
+  lastStored: StoredMessage | undefined;
   fileReadTracker: FileReadTracker;
   lastUsage: Usage | undefined;
   compactionRetryUsedThisTurn: boolean;
@@ -143,6 +148,10 @@ interface SessionConstructorArgs {
   providerView: Message[];
   agent: Agent;
   store: SessionStore;
+  /** A resumed session's stored messages; providerView may be a compacted view of them. */
+  stored?: StoredMessage[];
+  /** Starting usage of a resumed session, so its first request can compact. */
+  lastUsage?: Usage;
 }
 
 // Module-level registry: a per-call registry is unreferenced after
@@ -209,12 +218,12 @@ export class Session {
   public readonly createdAt: Date;
   public readonly meta: Record<string, unknown>;
 
-  constructor({ record, providerView, agent, store }: SessionConstructorArgs) {
+  constructor({ record, providerView, agent, store, stored, lastUsage }: SessionConstructorArgs) {
     this.id = record.id;
     this.createdAt = new Date(record.created_at);
     this.meta = record.meta;
 
-    const fullHistory = providerView.slice();
+    const fullHistory = stored ? stored.map((s) => s.message) : providerView.slice();
 
     const internal: SessionInternal = {
       id: record.id,
@@ -222,8 +231,9 @@ export class Session {
       store,
       providerView,
       fullHistory,
+      lastStored: stored?.at(-1),
       fileReadTracker: new FileReadTracker(),
-      lastUsage: undefined,
+      lastUsage,
       compactionRetryUsedThisTurn: false,
       invokedSkills: (record.invokedSkills ?? []).slice(),
       skillsLoadedEmitted: false,
@@ -234,7 +244,8 @@ export class Session {
       steeringQueue: [],
       interruptRequested: false,
       async append(messages: Message[]): Promise<void> {
-        await store.appendMessages(record.id, messages);
+        const appended = await store.appendMessages(record.id, messages);
+        internal.lastStored = Array.isArray(appended) && appended.length === messages.length ? appended.at(-1) : undefined;
         for (const m of messages) {
           providerView.push(m);
           fullHistory.push(m);

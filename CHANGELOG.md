@@ -2,6 +2,31 @@
 
 All notable changes to `@privos_ai/privos-agent-sdk` are documented here.
 
+## [0.6.5] — 2026-12-17
+
+### Fixed
+
+- A compaction lived only in memory: the store kept every message, and each resume replayed the whole transcript on
+  its first request. A host that resumes a session for every user message (one run per message) therefore sent the
+  full history every time, compacted it again within the run, and failed for good once the transcript passed the
+  model's window (seen on a 1M-token MiniMax route: every later message of the thread failed). The compacted view is
+  now saved in session meta (`privos.compaction`) next to the stored message it ends on, and a resume sends that view
+  plus the messages stored after it. The transcript is never rewritten. A view whose message was deleted or changed
+  (a rewind that reuses its seq, a truncation) is ignored and the transcript replays in full, as before.
+- The first request of a resumed session never compacted, because the size of the last request was unknown. The
+  input tokens of a run's last request are now saved (`privos.lastInputTokens`) and seed the threshold check on
+  resume; a session without them is estimated high (2.5 characters per token), so a long thread that never called a
+  tool compacts before its first request instead of sending its whole history.
+- A compaction's summary request carried the whole older part, so a near-window history made one request that timed
+  out rather than overflowed, and the turn failed on every later message. The summary now covers the newest older
+  turns that fit 80% of the window, cut where a turn begins; the earlier ones are named as dropped.
+- Context overflow is recognized whatever the route words it: MiniMax through LiteLLM ("context window exceeds limit
+  (2013)"), Anthropic's "input length and max_tokens exceed context limit", LiteLLM `ContextWindowExceededError`,
+  GLM, Kimi, Gemini and DashScope messages, on a 400 or 413. The OpenAI mapper checks the message also when a proxy
+  fills `code` (LiteLLM sends `"400"`). Output caps, thinking budgets, quotas and MiniMax's other 2013 error ("tool
+  call result does not follow tool call") are not matched. Such an error now gets the forced compaction and one retry
+  instead of ending the run.
+
 ## [0.6.4] — 2026-12-12
 
 ### Fixed

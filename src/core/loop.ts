@@ -6,6 +6,7 @@ import { buildEnvUserPrefix } from "./system-prompt.js";
 import { getAgentInternals } from "./agent.js";
 import { getSessionInternals, rejectSteeringQueue } from "./session.js";
 import { maybeCompact, runForcedCompaction } from "./compaction.js";
+import { buildCheckpoint, COMPACTION_META_KEY, LAST_INPUT_TOKENS_META_KEY } from "./compaction-checkpoint.js";
 import { executeToolCalls } from "./scheduler.js";
 import type { Event, PartialAssistantEvent, CompactionEvent, HookErrorEvent } from "./events.js";
 import { wrapInSystemReminder } from "../skills/system-reminder.js";
@@ -135,7 +136,8 @@ function* drainCompactionHookErrors(si: SessionInternal): Generator<HookErrorEve
 // Re-inject the skill listing + any previously invoked skill bodies after a
 // compaction so the model retains skill context once the older history is
 // summarized. Pushes directly to providerView (in-memory only) — the store
-// still has the originals; on resume the full history is replayed instead.
+// still has the originals; the view is then saved by saveCompaction, so a
+// resume sends it instead of the full history.
 // Shared by the threshold path (runLoop) and the forced ContextLengthError
 // recovery path (streamTurnWithContextRetry).
 function reinjectSkillContext(si: SessionInternal, ai: AgentInternal): void {
@@ -147,6 +149,19 @@ function reinjectSkillContext(si: SessionInternal, ai: AgentInternal): void {
       role: "user",
       content: [{ type: "text", text: wrapInSystemReminder(rec.substitutedBody) }],
     });
+  }
+}
+
+// Save the compacted view next to the last stored message, so a resume sends it plus what was stored after it
+// rather than the whole transcript (see compaction-checkpoint.ts). Best effort: on failure the resume replays the
+// transcript in full, as before.
+// A subagent child (toolsOverride set) runs once and is never resumed, so nothing is saved for it.
+async function saveCompaction(si: SessionInternal): Promise<void> {
+  if (!si.lastStored || si.toolsOverride !== undefined) return;
+  try {
+    await si.store.updateMeta(si.id, { [COMPACTION_META_KEY]: buildCheckpoint(si.lastStored, si.providerView) });
+  } catch {
+    // The in-memory view still applies to this run; a resume replays the transcript in full.
   }
 }
 
@@ -335,6 +350,7 @@ async function* streamTurnWithContextRetry(
       if (!reduced) throw err;
       yield buildCompactionEvent(si);
       reinjectSkillContext(si, ai);
+      await saveCompaction(si);
       // A context retry belongs to the same logical turn, including its model and budget.
       const retryReq = buildRequest(si, ai, opts, signal, selected);
       return yield* streamTurn(ai.provider, retryReq, ai.includePartialMessages);
@@ -480,6 +496,7 @@ export async function* runLoop(
         if (didCompact) {
           yield buildCompactionEvent(si);
           reinjectSkillContext(si, ai);
+          await saveCompaction(si);
         }
         // Stream the turn (yields PartialAssistantEvents, returns assembled result)
         const { assistantMessage, stopReason, usage } =
@@ -497,6 +514,10 @@ export async function* runLoop(
 
         if (stopReason !== "tool_use") {
           const finalText = extractFinalText(assistantMessage);
+          // The measured size lets the next resume compact before its first request (compaction-checkpoint.ts).
+          if (si.toolsOverride === undefined) {
+            await si.store.updateMeta(si.id, { [LAST_INPUT_TOKENS_META_KEY]: usage.input_tokens }).catch(() => {});
+          }
 
           // Stop boundary, normative ordering (module 15):
           // 1. Steering queued? Drain and continue — the model ended its answer

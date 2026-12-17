@@ -18,6 +18,7 @@ import type { PermissionMode } from "./types.js";
 import type { CanUseTool } from "../permissions/engine.js";
 import type { PermissionRule } from "../permissions/rules.js";
 import { defaultCompaction } from "./compaction.js";
+import { restoreSession } from "./compaction-checkpoint.js";
 import type { CompactionStrategy } from "./compaction.js";
 import { HookRunner } from "./hooks.js";
 import type { Hooks } from "./hooks.js";
@@ -454,9 +455,9 @@ export class Agent {
 
     // Resume: load persisted messages. New session: start empty.
     const storedMessages = input?.id ? await store.loadMessages(input.id) : [];
-    const providerView = storedMessages.map(sm => sm.message);
+    const { providerView, lastUsage } = restoreSession(record.meta, storedMessages);
 
-    const session = new Session({ record, providerView, agent: this, store });
+    const session = new Session({ record, providerView, stored: storedMessages, lastUsage, agent: this, store });
     // Register session for SkillTool/Subagent lookup. Held weakly and pruned when
     // the Session is garbage-collected, so a long-lived Agent stays bounded.
     internal.registerSession(record.id, getSessionInternals(session));

@@ -7,6 +7,7 @@ import type { AgentInternal } from "./agent.js";
 import type { CompactionEvent } from "./events.js";
 import { resolveOutputTokenBudget, resolveTurnModel, type TurnModel } from "./model-config.js";
 import { ContextLengthError } from "./errors.js";
+import { estimateTokens } from "./compaction-checkpoint.js";
 
 export interface CompactionContext {
   messages: Message[];
@@ -159,28 +160,65 @@ export async function summarizeWithProvider(
 
 const SUMMARY_HEAD = "<summary of earlier conversation>";
 
+/** Window assumed when the host configured none. */
+const FALLBACK_WINDOW_TOKENS = 200_000;
+
+/**
+ * The newest part of `older` that one summary request can carry: at most 80% of the window, cut where a turn begins
+ * (a user message without tool results) so a tool call is never split from its result. A session resumed from before
+ * compaction was saved can hold a near-window older part; sending it whole made one huge request that timed out
+ * instead of overflowing, and a timeout is not a ContextLengthError, so the turn failed on every later message.
+ * Returns the part and how many leading messages it leaves out.
+ */
+export function summarizableTail(older: Message[], contextWindow: number | undefined): { part: Message[]; dropped: number } {
+  const budget = 0.8 * (contextWindow ?? FALLBACK_WINDOW_TOKENS);
+  const sizes = older.map((m) => estimateTokens([m]));
+  let rest = sizes.reduce((a, b) => a + b, 0);
+  if (rest <= budget) return { part: older, dropped: 0 };
+  for (let i = 1; i < older.length; i++) {
+    rest -= sizes[i - 1]!;
+    const m = older[i]!;
+    const turnStart = m.role === "user" && !m.content.some((b) => b.type === "tool_result");
+    if (turnStart && rest <= budget) return { part: older.slice(i), dropped: i };
+  }
+  return { part: [], dropped: older.length };
+}
+
+/** Summarize what fits; say what did not. A part that still overflows is dropped with a note, as before. */
+async function summarizeOlder(
+  older: Message[],
+  ctx: CompactionContext,
+): Promise<string> {
+  const { provider, model, maxOutputTokens, contextWindow, signal, usageReport } = ctx;
+  const { part, dropped } = summarizableTail(older, contextWindow);
+  const droppedNote = (n: number) =>
+    `${n} earlier messages were dropped: they exceeded the model's context window and could not be summarized.`;
+  if (part.length === 0) return droppedNote(dropped);
+  const budget = resolveOutputTokenBudget(4096, maxOutputTokens, contextWindow)!;
+  try {
+    const summary = await summarizeWithProvider(provider, model, part, signal, budget);
+    if (usageReport) usageReport.usage = summary.usage;
+    return dropped > 0 ? `${droppedNote(dropped)}\n\n${summary.text}` : summary.text;
+  } catch (err) {
+    // The part alone no longer fits the window, so it cannot be summarized either. Drop it rather than fail every
+    // later run.
+    if (!(err instanceof ContextLengthError)) throw err;
+    return droppedNote(older.length);
+  }
+}
+
 export const defaultCompaction: CompactionStrategy = {
   id: "default-keep-recent-10",
 
-  async compact({ messages, provider, model, maxOutputTokens, contextWindow, signal, usageReport }: CompactionContext): Promise<Message[]> {
+  async compact(ctx: CompactionContext): Promise<Message[]> {
+    const { messages } = ctx;
     const recent = lastNTurnBoundaries(messages, 10);
     const older = messages.slice(0, messages.length - recent.length);
 
     // No older content — nothing to compact
     if (older.length === 0) return messages;
 
-    const budget = resolveOutputTokenBudget(4096, maxOutputTokens, contextWindow)!;
-    let summaryText: string;
-    try {
-      const summary = await summarizeWithProvider(provider, model, older, signal, budget);
-      summaryText = summary.text;
-      if (usageReport) usageReport.usage = summary.usage;
-    } catch (err) {
-      // The older part alone no longer fits the window, so it cannot be
-      // summarized either. Drop it rather than fail every later run.
-      if (!(err instanceof ContextLengthError)) throw err;
-      summaryText = `${older.length} earlier messages were dropped: they exceeded the model's context window and could not be summarized.`;
-    }
+    const summaryText = await summarizeOlder(older, ctx);
 
     const summaryMessage: Message = {
       role: "user",
@@ -199,9 +237,6 @@ export const defaultCompaction: CompactionStrategy = {
 // of the window compacts as the default does.
 // ---------------------------------------------------------------------------
 
-/** Window assumed when the host configured none. */
-const FALLBACK_WINDOW_TOKENS = 200_000;
-
 function isSummaryBlock(block: Message["content"][number] | undefined): boolean {
   return block?.type === "text" && block.text.startsWith(SUMMARY_HEAD);
 }
@@ -210,7 +245,7 @@ export const keepFirstMessageCompaction: CompactionStrategy = {
   id: "keep-first-message-recent-10",
 
   async compact(ctx: CompactionContext): Promise<Message[]> {
-    const { messages, provider, model, maxOutputTokens, contextWindow, signal, usageReport } = ctx;
+    const { messages, contextWindow } = ctx;
     const head = messages[0];
     if (head?.role !== "user") return defaultCompaction.compact(ctx);
     // The first message as the host sent it, without a summary an earlier compaction added.
@@ -226,16 +261,7 @@ export const keepFirstMessageCompaction: CompactionStrategy = {
     // Only the first message is older than the kept turns — nothing to condense.
     if (older.length <= 1) return messages;
 
-    const budget = resolveOutputTokenBudget(4096, maxOutputTokens, contextWindow)!;
-    let summaryText: string;
-    try {
-      const summary = await summarizeWithProvider(provider, model, older, signal, budget);
-      summaryText = summary.text;
-      if (usageReport) usageReport.usage = summary.usage;
-    } catch (err) {
-      if (!(err instanceof ContextLengthError)) throw err;
-      summaryText = `${older.length - 1} earlier messages were dropped: they exceeded the model's context window and could not be summarized.`;
-    }
+    const summaryText = await summarizeOlder(older, ctx);
 
     const kept: Message = {
       ...head,

@@ -10,7 +10,7 @@ import {
   RateLimitError,
   PrivOSAgentError,
 } from "../core/errors.js";
-import { readErrorCode, readRetryAfter, readStatus } from "./http-error-fields.js";
+import { isContextOverflow, readErrorCode, readRetryAfter, readStatus } from "./http-error-fields.js";
 
 export function mapOpenAIError(err: unknown): PrivOSAgentError {
   if (err instanceof PrivOSAgentError) return err;
@@ -28,18 +28,12 @@ export function mapOpenAIError(err: unknown): PrivOSAgentError {
       cause: err,
     });
   }
+  // The structured code, or the narrow message match: a proxy such as LiteLLM fills `code` with "400", so the
+  // message is checked whatever the code.
+  if ((status === 400 && readErrorCode(err) === "context_length_exceeded") || isContextOverflow(status, message)) {
+    return new ContextLengthError(message, { cause: err });
+  }
   if (status === 400) {
-    // Prefer the structured code; only fall back to a narrow message regex when
-    // no code is present. A broad regex (matching "max_tokens", "too long")
-    // misclassifies parameter-name and other 400s as context overflow,
-    // triggering a wasted forced compaction + retry.
-    const code = readErrorCode(err);
-    if (
-      code === "context_length_exceeded" ||
-      (code === undefined && /prompt is too long|maximum context length/i.test(message))
-    ) {
-      return new ContextLengthError(message, { cause: err });
-    }
     return new ProviderError(message, {
       status,
       retryable: false,
